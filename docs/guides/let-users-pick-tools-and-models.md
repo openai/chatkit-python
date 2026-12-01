@@ -52,9 +52,9 @@ const chatkit = useChatKit({
         description: "Answers right away",
       },
       {
-        id: "gpt-4.1",
-        label: "Quality",
-        description: "All rounder"
+        id: "gpt-6.2-sol",
+        label: "GPT-6.2 Sol",
+        description: "For everyday tasks and reasoning",
         default: true,
       },
     ],
@@ -81,7 +81,7 @@ class MyChatKitServer(ChatKitServer[RequestContext]):
     ) -> AsyncIterator[ThreadStreamEvent]:
         options = input_user_message and input_user_message.inference_options
 
-        model = options.model if options and options.model else "gpt-4.1-mini"
+        model = options.model if options and options.model else "gpt-6.2-sol"
         tool_choice = options.tool_choice.id if options and options.tool_choice else None
 
         # Use `model` and `tool_choice` when building your model request...
@@ -115,7 +115,7 @@ You control which tools each agent exposes; the composer’s tool menu just lets
 Use the selected model id to pick an underlying model or configuration when you call the OpenAI Responses API (or another provider):
 
 ```python
-model = inference.model if inference and inference.model else "gpt-4.1-mini"
+model = inference.model if inference and inference.model else "gpt-6.2-sol"
 
 response = await client.responses.create(
     model=model,
