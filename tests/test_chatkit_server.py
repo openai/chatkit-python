@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, AsyncIterator, Callable, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from helpers.mock_store import SQLiteStore
@@ -1785,16 +1786,124 @@ async def test_create_file_without_filestore():
             )
 
 
+def delete_request(attachment_id: str) -> AttachmentsDeleteReq:
+    return AttachmentsDeleteReq(
+        params=AttachmentDeleteParams(attachment_id=attachment_id)
+    )
+
+
 async def test_delete_file():
-    store = InMemoryFileStore()
-    store.files["test-file-id"] = {"id": "test-file-id"}
-    with make_server(file_store=store) as server:
-        await server.process_non_streaming(
-            AttachmentsDeleteReq(
-                params=AttachmentDeleteParams(attachment_id="test-file-id")
-            )
+    files = InMemoryFileStore()
+    with make_server(file_store=files) as server:
+        attachment = await files.create_attachment(
+            AttachmentCreateParams(name="file.txt", size=1, mime_type="text/plain"),
+            DEFAULT_CONTEXT,
         )
-        assert store.files == {}
+        await server.store.save_attachment(attachment, DEFAULT_CONTEXT)
+
+        result = await server.process_non_streaming(delete_request(attachment.id))
+
+        assert result.json == b"{}"
+        assert files.files == {}
+        with pytest.raises(NotFoundError):
+            await server.store.load_attachment(attachment.id, DEFAULT_CONTEXT)
+
+
+async def test_delete_uses_stored_id_for_both_deletes(monkeypatch):
+    files = InMemoryFileStore()
+    with make_server(file_store=files) as server:
+        attachment = FileAttachment(
+            id="canonical", name="file.txt", mime_type="text/plain"
+        )
+        load = AsyncMock(return_value=attachment)
+        delete_bytes = AsyncMock()
+        delete_metadata = AsyncMock()
+        monkeypatch.setattr(server.store, "load_attachment", load)
+        monkeypatch.setattr(files, "delete_attachment", delete_bytes)
+        monkeypatch.setattr(server.store, "delete_attachment", delete_metadata)
+
+        await server.process_non_streaming(delete_request("alias"))
+
+        load.assert_awaited_once_with("alias", DEFAULT_CONTEXT)
+        delete_bytes.assert_awaited_once_with(attachment.id, context=DEFAULT_CONTEXT)
+        delete_metadata.assert_awaited_once_with(attachment.id, context=DEFAULT_CONTEXT)
+
+
+@pytest.mark.parametrize(
+    "case", ["foreign", "missing_metadata", "lookup_error", "storage_error"]
+)
+async def test_failed_delete_preserves_attachment(monkeypatch, case):
+    files = InMemoryFileStore()
+    with make_server(file_store=files) as server:
+        attachment = await files.create_attachment(
+            AttachmentCreateParams(name="file.txt", size=1, mime_type="text/plain"),
+            DEFAULT_CONTEXT,
+        )
+        if case != "missing_metadata":
+            await server.store.save_attachment(attachment, DEFAULT_CONTEXT)
+        caller = (
+            RequestContext(user_id="other") if case == "foreign" else DEFAULT_CONTEXT
+        )
+        delete_bytes = AsyncMock(wraps=files.delete_attachment)
+        delete_metadata = AsyncMock(wraps=server.store.delete_attachment)
+        monkeypatch.setattr(files, "delete_attachment", delete_bytes)
+        monkeypatch.setattr(server.store, "delete_attachment", delete_metadata)
+        if case == "lookup_error":
+            monkeypatch.setattr(
+                server.store, "load_attachment", AsyncMock(side_effect=OSError)
+            )
+        if case == "storage_error":
+            delete_bytes.side_effect = OSError
+
+        error = OSError if case in ("lookup_error", "storage_error") else NotFoundError
+        with pytest.raises(error):
+            await server.process_non_streaming(delete_request(attachment.id), caller)
+
+        if case == "storage_error":
+            delete_bytes.assert_awaited_once_with(attachment.id, context=caller)
+        else:
+            delete_bytes.assert_not_awaited()
+        delete_metadata.assert_not_awaited()
+        assert files.files == {attachment.id: attachment}
+        if case not in ("missing_metadata", "lookup_error"):
+            assert (
+                await server.store.load_attachment(attachment.id, DEFAULT_CONTEXT)
+                == attachment
+            )
+
+
+@pytest.mark.parametrize("raw_id", ["../other.txt", "/other.txt", "..%2Fother.txt"])
+async def test_unregistered_paths_never_reach_storage(monkeypatch, raw_id):
+    files = InMemoryFileStore()
+    with make_server(file_store=files) as server:
+        delete_bytes = AsyncMock()
+        delete_metadata = AsyncMock()
+        monkeypatch.setattr(files, "delete_attachment", delete_bytes)
+        monkeypatch.setattr(server.store, "delete_attachment", delete_metadata)
+        with pytest.raises(NotFoundError):
+            await server.process_non_streaming(delete_request(raw_id))
+        delete_bytes.assert_not_awaited()
+        delete_metadata.assert_not_awaited()
+
+
+async def test_storage_can_reject_delete_for_a_reader(monkeypatch):
+    files = InMemoryFileStore()
+    with make_server(file_store=files) as server:
+        attachment = await files.create_attachment(
+            AttachmentCreateParams(name="file.txt", size=1, mime_type="text/plain"),
+            DEFAULT_CONTEXT,
+        )
+        await server.store.save_attachment(attachment, DEFAULT_CONTEXT)
+        # The caller can read the record, but the existing byte store denies deletion.
+        deny = AsyncMock(side_effect=NotFoundError)
+        delete_metadata = AsyncMock()
+        monkeypatch.setattr(files, "delete_attachment", deny)
+        monkeypatch.setattr(server.store, "delete_attachment", delete_metadata)
+        with pytest.raises(NotFoundError):
+            await server.process_non_streaming(delete_request(attachment.id))
+        deny.assert_awaited_once_with(attachment.id, context=DEFAULT_CONTEXT)
+        delete_metadata.assert_not_awaited()
+        assert files.files == {attachment.id: attachment}
 
 
 async def test_delete_file_without_filestore():

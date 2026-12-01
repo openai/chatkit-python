@@ -482,12 +482,12 @@ class ChatKitServer(ABC, Generic[TContext]):
                 return self._serialize(attachment)
             case AttachmentsDeleteReq():
                 attachment_store = self._get_attachment_store()
-                await attachment_store.delete_attachment(
-                    request.params.attachment_id, context=context
+                attachment = await self.store.load_attachment(
+                    request.params.attachment_id, context
                 )
-                await self.store.delete_attachment(
-                    request.params.attachment_id, context=context
-                )
+                attachment_id = attachment.id
+                await attachment_store.delete_attachment(attachment_id, context=context)
+                await self.store.delete_attachment(attachment_id, context=context)
                 return b"{}"
             case InputTranscribeReq():
                 audio_bytes = base64.b64decode(request.params.audio_base64)

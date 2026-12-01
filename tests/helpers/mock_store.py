@@ -177,8 +177,8 @@ class SQLiteStore(Store[RequestContext]):
     ) -> Attachment:
         with self._create_connection() as conn:
             file_cursor = conn.execute(
-                "SELECT data FROM files WHERE id = ?",  # TODO: consider checking user_id
-                (attachment_id,),
+                "SELECT data FROM files WHERE id = ? AND user_id = ?",
+                (attachment_id, context.user_id),
             ).fetchone()
             if file_cursor is None:
                 raise NotFoundError(f"File {attachment_id} not found")
