@@ -233,7 +233,7 @@ from chatkit.agents import AgentContext, simple_to_agent_input, stream_agent_res
 assistant = Agent(
     name="assistant",
     instructions="You are a helpful assistant.",
-    model="gpt-4.1-mini",
+    model="gpt-6.2-sol",
 )
 
 class MyChatKitServer(ChatKitServer[dict]):
