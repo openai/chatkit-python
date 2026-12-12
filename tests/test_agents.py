@@ -595,6 +595,33 @@ async def test_input_item_converter_user_input_with_tags():
     }
 
 
+async def test_input_item_converter_preserves_distinct_mentions_with_the_same_text():
+    class DocumentConverter(ThreadItemConverter):
+        async def tag_to_message_content(self, tag):
+            return ResponseInputTextParam(
+                type="input_text", text=f"{tag.id}: {tag.text}"
+            )
+
+    first = UserMessageTagContent(id="doc_a", text="Roadmap", data={})
+    second = UserMessageTagContent(id="doc_b", text="Roadmap", data={})
+    alias = UserMessageTagContent(id="doc_a", text="Plan", data={})
+    message = UserMessageItem(
+        id="123",
+        content=[first, second, first, alias],
+        attachments=[],
+        inference_options=InferenceOptions(),
+        thread_id=thread.id,
+        created_at=datetime.now(),
+    )
+
+    _, context = await DocumentConverter().to_agent_input(message)
+    assert cast(Message, context)["content"][1:] == [
+        {"type": "input_text", "text": "doc_a: Roadmap"},
+        {"type": "input_text", "text": "doc_b: Roadmap"},
+        {"type": "input_text", "text": "doc_a: Plan"},
+    ]
+
+
 async def test_input_item_converter_user_input_with_tags_throws_by_default():
     items = [
         UserMessageItem(
