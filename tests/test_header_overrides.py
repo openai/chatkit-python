@@ -61,12 +61,20 @@ def test_responses_headers_are_restored_if_chat_reset_fails(
 async def test_closing_server_stream_in_another_task_preserves_caller_headers(
     original_headers,
 ):
+    finalizer_headers = []
+
     async def responder(*args) -> AsyncIterator[ThreadStreamEvent]:
-        for text in ("first", "second", "unread"):
-            headers = chat_completions_headers_override.get()
-            assert headers and "ChatKit/Python" in headers["User-Agent"]
-            assert responses_headers_override.get() == headers
-            yield ProgressUpdateEvent(text=text)
+        try:
+            for text in ("first", "second", "unread"):
+                headers = chat_completions_headers_override.get()
+                assert headers and "ChatKit/Python" in headers["User-Agent"]
+                assert responses_headers_override.get() == headers
+                yield ProgressUpdateEvent(text=text)
+        finally:
+            finalizer_headers.append((
+                chat_completions_headers_override.get(),
+                responses_headers_override.get(),
+            ))
 
     request = ThreadsCreateReq(
         params=ThreadCreateParams(
@@ -100,6 +108,10 @@ async def test_closing_server_stream_in_another_task_preserves_caller_headers(
                 event = decode_event(await anext(events))
                 assert isinstance(event, ProgressUpdateEvent) and event.text == "second"
                 await events.aclose()
+                assert len(finalizer_headers) == 1
+                closed_chat, closed_responses = finalizer_headers[0]
+                assert closed_chat and "ChatKit/Python" in closed_chat["User-Agent"]
+                assert closed_responses == closed_chat
                 assert chat_completions_headers_override.get() is chat
                 assert responses_headers_override.get() is responses
 

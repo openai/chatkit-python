@@ -268,7 +268,12 @@ def make_server(
         db.close()
 
 
-async def test_stream_cancellation_persists_pending_assistant_message_and_hidden_context():
+@pytest.mark.parametrize("stop", ["cancel", "iterator", "json_events"])
+async def test_stream_cancellation_persists_pending_assistant_message_and_hidden_context(
+    stop,
+):
+    finalized = asyncio.Event()
+
     async def responder(
         thread: ThreadMetadata, input: UserMessageItem | None, context: Any
     ) -> AsyncIterator[ThreadStreamEvent]:
@@ -280,14 +285,17 @@ async def test_stream_cancellation_persists_pending_assistant_message_and_hidden
                 thread_id=thread.id,
             )
         )
-        yield ThreadItemUpdatedEvent(
-            item_id="assistant-message-pending",
-            update=AssistantMessageContentPartTextDelta(
-                content_index=0,
-                delta="World!",
-            ),
-        )
-        raise asyncio.CancelledError()
+        try:
+            yield ThreadItemUpdatedEvent(
+                item_id="assistant-message-pending",
+                update=AssistantMessageContentPartTextDelta(
+                    content_index=0,
+                    delta="World!",
+                ),
+            )
+            raise asyncio.CancelledError()
+        finally:
+            finalized.set()
 
     with make_server(responder) as server:
         # Allow hidden_context id generation in this test store
@@ -317,9 +325,19 @@ async def test_stream_cancellation_persists_pending_assistant_message_and_hidden
         assert isinstance(stream, StreamingResult)
 
         events: list[ThreadStreamEvent] = []
-        with pytest.raises(asyncio.CancelledError):  # noqa: PT012
-            async for raw in stream.json_events:
+        if stop == "cancel":
+            with pytest.raises(asyncio.CancelledError):  # noqa: PT012
+                async for raw in stream.json_events:
+                    events.append(decode_event(raw))
+        else:
+            iterator = stream.__aiter__() if stop == "iterator" else stream.json_events
+            async for raw in iterator:
                 events.append(decode_event(raw))
+                if isinstance(events[-1], ThreadItemUpdatedEvent):
+                    break
+            await iterator.aclose()
+
+        assert finalized.is_set()
 
         thread = next(e.thread for e in events if e.type == "thread.created")
         items = await server.store.load_thread_items(
@@ -1076,6 +1094,59 @@ async def test_calls_action():
         assert isinstance(events[1], ThreadItemUpdatedEvent)
         assert events[1].update.type == "widget.root.updated"
         assert events[1].update.widget == Card(children=[Text(value="Email sent!")])
+
+
+@pytest.mark.parametrize("plain_iterator", [False, True])
+async def test_early_close_of_resumed_structured_input_stream(plain_iterator, caplog):
+    finalized = asyncio.Event()
+
+    async def response():
+        try:
+            yield ProgressUpdateEvent(text="Working")
+        finally:
+            finalized.set()
+
+    class PlainIterator:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return ProgressUpdateEvent(text="Working")
+
+    source = PlainIterator() if plain_iterator else response()
+    with make_server(lambda *_: source) as server:
+        thread = ThreadMetadata(id="thread", created_at=datetime.now())
+        item = StructuredInputItem(
+            id="si_1",
+            thread_id=thread.id,
+            created_at=datetime.now(),
+            inputs=[StructuredInputFreeform(id="details", question="Any details?")],
+        )
+        await server.store.save_thread(thread, DEFAULT_CONTEXT)
+        await server.store.add_thread_item(thread.id, item, DEFAULT_CONTEXT)
+        request = ThreadsAddStructuredInputReq(
+            params=ThreadAddStructuredInputParams(
+                thread_id=thread.id,
+                item_id=item.id,
+                input=StructuredInputSubmission(status="skipped"),
+            )
+        )
+        result = await server.process(request.model_dump_json(), DEFAULT_CONTEXT)
+        assert isinstance(result, StreamingResult)
+        async for raw in result.json_events:
+            if isinstance(decode_event(raw), ProgressUpdateEvent):
+                break
+        else:
+            pytest.fail("the responder did not resume")
+
+        await result.json_events.aclose()
+        if not plain_iterator:
+            assert finalized.is_set()
+        assert "Error closing responder stream" not in caplog.text
+        items = await server.store.load_thread_items(
+            thread.id, None, 1, "desc", DEFAULT_CONTEXT
+        )
+        assert items.data[0].type == "sdk_hidden_context"
 
 
 async def test_add_structured_input_replaces_item_with_custom_answer_and_resumes_response():
