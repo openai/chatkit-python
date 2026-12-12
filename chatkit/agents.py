@@ -1115,13 +1115,14 @@ class ThreadItemConverter:
                 )
             )
 
-        # Dedupe tags (preserve order) and resolve to message content
+        # Different entities can share a label, and one entity can have several labels.
         if raw_tags:
             seen, uniq_tags = set(), []
-            for t in raw_tags:
-                if t.text not in seen:
-                    seen.add(t.text)
-                    uniq_tags.append(t)
+            for tag in raw_tags:
+                key = (tag.id, tag.text)
+                if key not in seen:
+                    seen.add(key)
+                    uniq_tags.append(tag)
 
             tag_content: ResponseInputMessageContentListParam = [
                 # should return summarized text items
