@@ -2,7 +2,8 @@ import asyncio
 import base64
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
-from contextlib import contextmanager
+from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime
 from typing import (
     Any,
@@ -256,23 +257,56 @@ async def stream_widget(
 
 @contextmanager
 def agents_sdk_user_agent_override():
+    """Temporarily override Agents SDK headers in the current context.
+
+    Enter and exit in the same context to restore the caller's headers.
+    Server streams use one scope per read so no override spans a yielded event.
+    """
     ua = f"Agents/Python {agents.__version__} ChatKit/Python {__version__}"
     chat_completions_token = chat_completions_headers_override.set({"User-Agent": ua})
     responses_token = responses_headers_override.set({"User-Agent": ua})
 
-    yield
+    try:
+        yield
+    finally:
+        # A token cannot be reset outside the context that created it.
+        with suppress(ValueError):
+            chat_completions_headers_override.reset(chat_completions_token)
+        with suppress(ValueError):
+            responses_headers_override.reset(responses_token)
 
-    chat_completions_headers_override.reset(chat_completions_token)
-    responses_headers_override.reset(responses_token)
+
+@asynccontextmanager
+async def _responder_stream(
+    stream: Callable[[], AsyncIterator[ThreadStreamEvent]],
+) -> AsyncIterator[AsyncIterator[ThreadStreamEvent]]:
+    with agents_sdk_user_agent_override():
+        source = stream()
+    try:
+        yield source
+    except (Exception, asyncio.CancelledError, GeneratorExit):
+        # Responders can return plain async iterators without aclose().
+        if (close := getattr(source, "aclose", None)) is not None:
+            try:
+                with agents_sdk_user_agent_override():
+                    await close()
+            except Exception:
+                # Preserve the original error or cancellation.
+                logger.exception("Error closing responder stream")
+        raise
+
+
+@dataclass
+class _StreamState:
+    serialization_failed: bool = False
 
 
 class StreamingResult(AsyncIterable[bytes]):
     def __init__(self, stream: AsyncGenerator[bytes, None]):
         self.json_events = stream
 
-    async def __aiter__(self):
-        async for event in self.json_events:
-            yield event
+    def __aiter__(self) -> AsyncGenerator[bytes, None]:
+        return self.json_events
 
 
 class NonStreamingResult:
@@ -532,10 +566,20 @@ class ChatKitServer(ABC, Generic[TContext]):
     async def _process_streaming(
         self, request: StreamingReq, context: TContext
     ) -> AsyncGenerator[bytes, None]:
+        state = _StreamState()
         try:
-            async for event in self._process_streaming_impl(request, context):
-                b = self._serialize(event)
-                yield b"data: " + b + b"\n\n"
+            async with aclosing(
+                self._process_streaming_impl(request, context, state)
+            ) as events:
+                async for event in events:
+                    try:
+                        b = self._serialize(event)
+                    except Exception:
+                        # aclosing() sends GeneratorExit to the event producer even
+                        # when serialization failed and the caller never cancelled.
+                        state.serialization_failed = True
+                        raise
+                    yield b"data: " + b + b"\n\n"
         except asyncio.CancelledError:
             # Let cancellation bubble up without logging as an error.
             raise
@@ -544,7 +588,7 @@ class ChatKitServer(ABC, Generic[TContext]):
             raise
 
     async def _process_streaming_impl(
-        self, request: StreamingReq, context: TContext
+        self, request: StreamingReq, context: TContext, state: _StreamState
     ) -> AsyncGenerator[ThreadStreamEvent, None]:
         match request:
             case ThreadsCreateReq():
@@ -561,12 +605,9 @@ class ChatKitServer(ABC, Generic[TContext]):
                 user_message = await self._build_user_message_item(
                     request.params.input, thread, context
                 )
-                async for event in self._process_new_thread_item_respond(
-                    thread,
-                    user_message,
-                    context,
-                ):
-                    yield event
+                events = self._process_new_thread_item_respond(
+                    thread, user_message, context, state
+                )
 
             case ThreadsAddUserMessageReq():
                 thread = await self.store.load_thread(
@@ -575,12 +616,9 @@ class ChatKitServer(ABC, Generic[TContext]):
                 user_message = await self._build_user_message_item(
                     request.params.input, thread, context
                 )
-                async for event in self._process_new_thread_item_respond(
-                    thread,
-                    user_message,
-                    context,
-                ):
-                    yield event
+                events = self._process_new_thread_item_respond(
+                    thread, user_message, context, state
+                )
 
             case ThreadsAddClientToolOutputReq():
                 thread = await self.store.load_thread(
@@ -614,12 +652,12 @@ class ChatKitServer(ABC, Generic[TContext]):
                 # when creating input response messages.
                 await self._cleanup_pending_client_tool_call(thread, context)
 
-                async for event in self._process_events(
+                events = self._process_events(
                     thread,
                     context,
                     lambda: self.respond(thread, None, context),
-                ):
-                    yield event
+                    state,
+                )
 
             case ThreadsAddStructuredInputReq():
                 thread = await self.store.load_thread(
@@ -646,15 +684,18 @@ class ChatKitServer(ABC, Generic[TContext]):
                     # Keep this replacement inside _process_events so it is persisted
                     # through the same event pipeline as other thread item replacements.
                     yield ThreadItemReplacedEvent(item=updated_item)
-                    async for event in self.respond(thread, None, context):
-                        yield event
+                    async with _responder_stream(
+                        lambda: self.respond(thread, None, context)
+                    ) as response:
+                        async for event in response:
+                            yield event
 
-                async for event in self._process_events(
+                events = self._process_events(
                     thread,
                     context,
                     stream_structured_input_response,
-                ):
-                    yield event
+                    state,
+                )
 
             case ThreadsRetryAfterItemReq():
                 thread_metadata = await self.store.load_thread(
@@ -682,7 +723,7 @@ class ChatKitServer(ABC, Generic[TContext]):
                         await self.store.delete_thread_item(
                             request.params.thread_id, item.id, context=context
                         )
-                    async for event in self._process_events(
+                    events = self._process_events(
                         thread_metadata,
                         context,
                         lambda: self.respond(
@@ -690,8 +731,10 @@ class ChatKitServer(ABC, Generic[TContext]):
                             user_message_item,
                             context,
                         ),
-                    ):
-                        yield event
+                        state,
+                    )
+                else:
+                    return
             case ThreadsCustomActionReq():
                 thread_metadata = await self.store.load_thread(
                     request.params.thread_id, context=context
@@ -713,7 +756,7 @@ class ChatKitServer(ABC, Generic[TContext]):
                     )
                     return
 
-                async for event in self._process_events(
+                events = self._process_events(
                     thread_metadata,
                     context,
                     lambda: self.action(
@@ -722,11 +765,15 @@ class ChatKitServer(ABC, Generic[TContext]):
                         item,
                         context,
                     ),
-                ):
-                    yield event
+                    state,
+                )
 
             case _:
                 assert_never(request)
+
+        async with aclosing(events):
+            async for event in events:
+                yield event
 
     async def _process_sync_custom_action(
         self, request: ThreadsSyncCustomActionReq, context: TContext
@@ -819,7 +866,8 @@ class ChatKitServer(ABC, Generic[TContext]):
         thread: ThreadMetadata,
         item: UserMessageItem,
         context: TContext,
-    ) -> AsyncIterator[ThreadStreamEvent]:
+        state: _StreamState,
+    ) -> AsyncGenerator[ThreadStreamEvent, None]:
         # Store the updated attachments (now that they have a thread id).
         for attachment in item.attachments:
             await self.store.save_attachment(attachment, context=context)
@@ -827,19 +875,23 @@ class ChatKitServer(ABC, Generic[TContext]):
         await self.store.add_thread_item(thread.id, item, context=context)
         yield ThreadItemDoneEvent(item=item)
 
-        async for event in self._process_events(
+        events = self._process_events(
             thread,
             context,
             lambda: self.respond(thread, item, context),
-        ):
-            yield event
+            state,
+        )
+        async with aclosing(events):
+            async for event in events:
+                yield event
 
     async def _process_events(
         self,
         thread: ThreadMetadata,
         context: TContext,
         stream: Callable[[], AsyncIterator[ThreadStreamEvent]],
-    ) -> AsyncIterator[ThreadStreamEvent]:
+        state: _StreamState,
+    ) -> AsyncGenerator[ThreadStreamEvent, None]:
         await asyncio.sleep(0)  # allow the response to start streaming
 
         # Send initial stream options
@@ -853,62 +905,74 @@ class ChatKitServer(ABC, Generic[TContext]):
         # so that we can persist them when the stream is cancelled.
         pending_items: dict[str, ThreadItem] = {}
 
-        try:
-            with agents_sdk_user_agent_override():
-                async for event in stream():
-                    if isinstance(event, ThreadItemAddedEvent):
-                        # Stash an isolated copy in case we need to persist unfinished items
-                        # on cancellation; downstream handlers keep using the original event.item.
-                        pending_items[event.item.id] = event.item.model_copy(deep=True)
+        async def process_events(
+            source: AsyncIterator[ThreadStreamEvent],
+        ) -> AsyncGenerator[ThreadStreamEvent, None]:
+            nonlocal last_thread
+            async for event in source:
+                if isinstance(event, ThreadItemAddedEvent):
+                    # Stash an isolated copy in case we need to persist unfinished items
+                    # on cancellation; downstream handlers keep using the original event.item.
+                    pending_items[event.item.id] = event.item.model_copy(deep=True)
 
-                    match event:
-                        case ThreadItemDoneEvent():
-                            await self.store.add_thread_item(
-                                thread.id, event.item, context=context
-                            )
-                            pending_items.pop(event.item.id, None)
-                        case ThreadItemRemovedEvent():
-                            await self.store.delete_thread_item(
-                                thread.id, event.item_id, context=context
-                            )
-                            pending_items.pop(event.item_id, None)
-                        case ThreadItemReplacedEvent():
-                            await self.store.save_item(
-                                thread.id, event.item, context=context
-                            )
-                            pending_items.pop(event.item.id, None)
-                        case ThreadItemUpdatedEvent():
-                            # Keep pending assistant message and workflow items up to date
-                            # so that we have a reference to the latest version of these pending items
-                            # when the stream is cancelled.
-                            self._update_pending_items(pending_items, event)
-
-                    # special case - don't send hidden context items back to the client
-                    should_swallow_event = isinstance(
-                        event, ThreadItemDoneEvent
-                    ) and isinstance(
-                        event.item, (HiddenContextItem, SDKHiddenContextItem)
-                    )
-
-                    if not should_swallow_event:
-                        yield event
-
-                    # in case user updated the thread while streaming
-                    if thread != last_thread:
-                        last_thread = thread.model_copy(deep=True)
-                        await self.store.save_thread(thread, context=context)
-                        yield ThreadUpdatedEvent(
-                            thread=self._to_thread_response(thread)
+                match event:
+                    case ThreadItemDoneEvent():
+                        await self.store.add_thread_item(
+                            thread.id, event.item, context=context
                         )
+                        pending_items.pop(event.item.id, None)
+                    case ThreadItemRemovedEvent():
+                        await self.store.delete_thread_item(
+                            thread.id, event.item_id, context=context
+                        )
+                        pending_items.pop(event.item_id, None)
+                    case ThreadItemReplacedEvent():
+                        await self.store.save_item(
+                            thread.id, event.item, context=context
+                        )
+                        pending_items.pop(event.item.id, None)
+                    case ThreadItemUpdatedEvent():
+                        # Keep pending assistant message and workflow items up to date
+                        # so that we have a reference to the latest version of these pending items
+                        # when the stream is cancelled.
+                        self._update_pending_items(pending_items, event)
+
+                # special case - don't send hidden context items back to the client
+                should_swallow_event = isinstance(
+                    event, ThreadItemDoneEvent
+                ) and isinstance(event.item, (HiddenContextItem, SDKHiddenContextItem))
+
+                if not should_swallow_event:
+                    yield event
+
                 # in case user updated the thread while streaming
                 if thread != last_thread:
                     last_thread = thread.model_copy(deep=True)
                     await self.store.save_thread(thread, context=context)
                     yield ThreadUpdatedEvent(thread=self._to_thread_response(thread))
-        except asyncio.CancelledError:
-            await self.handle_stream_cancelled(
-                thread, list(pending_items.values()), context
-            )
+            # in case user updated the thread while streaming
+            if thread != last_thread:
+                last_thread = thread.model_copy(deep=True)
+                await self.store.save_thread(thread, context=context)
+                yield ThreadUpdatedEvent(thread=self._to_thread_response(thread))
+
+        try:
+            async with (
+                _responder_stream(stream) as source,
+                aclosing(process_events(source)) as events,
+            ):
+                while True:
+                    # Restore the consumer's headers before handing over each event.
+                    with agents_sdk_user_agent_override():
+                        event = await anext(events, None)
+                    if event is None:
+                        break
+                    yield event
+        except (asyncio.CancelledError, GeneratorExit):
+            if not state.serialization_failed:
+                await self.handle_stream_cancelled(
+                    thread, list(pending_items.values()), context
+                )
             raise
         except CustomStreamError as e:
             yield ErrorEvent(
