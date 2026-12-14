@@ -1,9 +1,11 @@
 import asyncio
 from contextlib import aclosing
+from datetime import datetime
 from typing import AsyncIterator
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from pydantic_core import PydanticSerializationError
 
 from chatkit.server import (
     StreamingResult,
@@ -12,9 +14,12 @@ from chatkit.server import (
     responses_headers_override,
 )
 from chatkit.types import (
+    AssistantMessageItem,
+    ClientEffectEvent,
     InferenceOptions,
     ProgressUpdateEvent,
     ThreadCreateParams,
+    ThreadItemDoneEvent,
     ThreadsCreateReq,
     ThreadStreamEvent,
     UserMessageInput,
@@ -241,6 +246,91 @@ async def test_manually_holding_override_across_yield_requires_same_context_clea
 
     assert chat_completions_headers_override.get() is original_headers
     assert responses_headers_override.get() is original_headers
+
+
+@pytest.mark.parametrize("failure", ["store", "serialize"])
+async def test_stream_failure_closes_responder_without_cancellation(
+    failure, original_headers, monkeypatch
+):
+    closed = []
+
+    async def responder(thread, *args) -> AsyncIterator[ThreadStreamEvent]:
+        try:
+            yield ProgressUpdateEvent(text="ready")
+            if failure == "store":
+                yield ThreadItemDoneEvent(
+                    item=AssistantMessageItem(
+                        id="reply",
+                        thread_id=thread.id,
+                        created_at=datetime.now(),
+                        content=[],
+                    )
+                )
+            else:
+                yield ClientEffectEvent(name="test", data={"x": object()})
+        finally:
+            await asyncio.sleep(0)
+            closed.append((
+                chat_completions_headers_override.get(),
+                responses_headers_override.get(),
+            ))
+
+    request = ThreadsCreateReq(
+        params=ThreadCreateParams(
+            input=UserMessageInput(
+                content=[UserMessageTextContent(text="Hello")],
+                attachments=[],
+                inference_options=InferenceOptions(),
+            )
+        )
+    )
+    with make_server(responder) as server:
+        cancelled = AsyncMock(wraps=server.handle_stream_cancelled)
+        monkeypatch.setattr(server, "handle_stream_cancelled", cancelled)
+        result = await server.process(request.model_dump_json(), DEFAULT_CONTEXT)
+        assert isinstance(result, StreamingResult)
+        events = result.json_events
+        created = decode_event(await anext(events))
+        assert created.type == "thread.created"
+        async for raw in events:
+            if decode_event(raw).type == "progress_update":
+                break
+        else:
+            pytest.fail("missing progress event")
+
+        async def finish():
+            chat = {"User-Agent": "second-chat"}
+            responses = {"User-Agent": "second-responses"}
+            chat_completions_headers_override.set(chat)
+            responses_headers_override.set(responses)
+            if failure == "store":
+                monkeypatch.setattr(
+                    server.store,
+                    "add_thread_item",
+                    AsyncMock(side_effect=RuntimeError("store")),
+                )
+                assert decode_event(await anext(events)).type == "error"
+                with pytest.raises(StopAsyncIteration):
+                    await anext(events)
+            else:
+                with pytest.raises(PydanticSerializationError):
+                    await anext(events)
+
+            assert len(closed) == 1
+            first, second = closed[0]
+            assert first and "ChatKit/Python" in first["User-Agent"]
+            assert second == first
+            assert chat_completions_headers_override.get() is chat
+            assert responses_headers_override.get() is responses
+
+        await asyncio.create_task(finish())
+        cancelled.assert_not_awaited()
+        items = await server.store.load_thread_items(
+            created.thread.id, None, 10, "asc", DEFAULT_CONTEXT
+        )
+        assert [item.type for item in items.data] == ["user_message"]
+        assert chat_completions_headers_override.get() is original_headers
+        assert responses_headers_override.get() is original_headers
 
 
 async def test_respond_failure_restores_headers_after_streaming(original_headers):

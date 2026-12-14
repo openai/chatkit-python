@@ -3,6 +3,7 @@ import base64
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime
 from typing import (
     Any,
@@ -283,16 +284,21 @@ async def _responder_stream(
         source = stream()
     try:
         yield source
-    except (asyncio.CancelledError, GeneratorExit):
+    except (Exception, asyncio.CancelledError, GeneratorExit):
         # Responders can return plain async iterators without aclose().
         if (close := getattr(source, "aclose", None)) is not None:
             try:
                 with agents_sdk_user_agent_override():
                     await close()
             except Exception:
-                # A cleanup error must not prevent saving pending messages.
+                # Preserve the original error or cancellation.
                 logger.exception("Error closing responder stream")
         raise
+
+
+@dataclass
+class _StreamState:
+    serialization_failed: bool = False
 
 
 class StreamingResult(AsyncIterable[bytes]):
@@ -560,12 +566,19 @@ class ChatKitServer(ABC, Generic[TContext]):
     async def _process_streaming(
         self, request: StreamingReq, context: TContext
     ) -> AsyncGenerator[bytes, None]:
+        state = _StreamState()
         try:
             async with aclosing(
-                self._process_streaming_impl(request, context)
+                self._process_streaming_impl(request, context, state)
             ) as events:
                 async for event in events:
-                    b = self._serialize(event)
+                    try:
+                        b = self._serialize(event)
+                    except Exception:
+                        # aclosing() sends GeneratorExit to the event producer even
+                        # when serialization failed and the caller never cancelled.
+                        state.serialization_failed = True
+                        raise
                     yield b"data: " + b + b"\n\n"
         except asyncio.CancelledError:
             # Let cancellation bubble up without logging as an error.
@@ -575,7 +588,7 @@ class ChatKitServer(ABC, Generic[TContext]):
             raise
 
     async def _process_streaming_impl(
-        self, request: StreamingReq, context: TContext
+        self, request: StreamingReq, context: TContext, state: _StreamState
     ) -> AsyncGenerator[ThreadStreamEvent, None]:
         match request:
             case ThreadsCreateReq():
@@ -593,7 +606,7 @@ class ChatKitServer(ABC, Generic[TContext]):
                     request.params.input, thread, context
                 )
                 events = self._process_new_thread_item_respond(
-                    thread, user_message, context
+                    thread, user_message, context, state
                 )
 
             case ThreadsAddUserMessageReq():
@@ -604,7 +617,7 @@ class ChatKitServer(ABC, Generic[TContext]):
                     request.params.input, thread, context
                 )
                 events = self._process_new_thread_item_respond(
-                    thread, user_message, context
+                    thread, user_message, context, state
                 )
 
             case ThreadsAddClientToolOutputReq():
@@ -643,6 +656,7 @@ class ChatKitServer(ABC, Generic[TContext]):
                     thread,
                     context,
                     lambda: self.respond(thread, None, context),
+                    state,
                 )
 
             case ThreadsAddStructuredInputReq():
@@ -680,6 +694,7 @@ class ChatKitServer(ABC, Generic[TContext]):
                     thread,
                     context,
                     stream_structured_input_response,
+                    state,
                 )
 
             case ThreadsRetryAfterItemReq():
@@ -716,6 +731,7 @@ class ChatKitServer(ABC, Generic[TContext]):
                             user_message_item,
                             context,
                         ),
+                        state,
                     )
                 else:
                     return
@@ -749,6 +765,7 @@ class ChatKitServer(ABC, Generic[TContext]):
                         item,
                         context,
                     ),
+                    state,
                 )
 
             case _:
@@ -849,6 +866,7 @@ class ChatKitServer(ABC, Generic[TContext]):
         thread: ThreadMetadata,
         item: UserMessageItem,
         context: TContext,
+        state: _StreamState,
     ) -> AsyncGenerator[ThreadStreamEvent, None]:
         # Store the updated attachments (now that they have a thread id).
         for attachment in item.attachments:
@@ -861,6 +879,7 @@ class ChatKitServer(ABC, Generic[TContext]):
             thread,
             context,
             lambda: self.respond(thread, item, context),
+            state,
         )
         async with aclosing(events):
             async for event in events:
@@ -871,6 +890,7 @@ class ChatKitServer(ABC, Generic[TContext]):
         thread: ThreadMetadata,
         context: TContext,
         stream: Callable[[], AsyncIterator[ThreadStreamEvent]],
+        state: _StreamState,
     ) -> AsyncGenerator[ThreadStreamEvent, None]:
         await asyncio.sleep(0)  # allow the response to start streaming
 
@@ -949,9 +969,10 @@ class ChatKitServer(ABC, Generic[TContext]):
                         break
                     yield event
         except (asyncio.CancelledError, GeneratorExit):
-            await self.handle_stream_cancelled(
-                thread, list(pending_items.values()), context
-            )
+            if not state.serialization_failed:
+                await self.handle_stream_cancelled(
+                    thread, list(pending_items.values()), context
+                )
             raise
         except CustomStreamError as e:
             yield ErrorEvent(
