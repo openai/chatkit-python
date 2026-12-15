@@ -456,22 +456,26 @@ async def _convert_annotation(
     return None
 
 
-def _function_call_metadata(raw_item: object) -> tuple[str | None, str | None]:
+def _function_call_metadata(
+    raw_item: object,
+) -> tuple[str | None, str | None, str | None]:
     if isinstance(raw_item, dict):
         if raw_item.get("type") != "function_call":
-            return None, None
+            return None, None, None
 
+        name = raw_item.get("name")
         call_id = raw_item.get("call_id")
         item_id = raw_item.get("id")
         return (
+            name if isinstance(name, str) else None,
             call_id if isinstance(call_id, str) else None,
             item_id if isinstance(item_id, str) else None,
         )
 
     if isinstance(raw_item, ResponseFunctionToolCall):
-        return raw_item.call_id, raw_item.id
+        return raw_item.name, raw_item.call_id, raw_item.id
 
-    return None, None
+    return None, None, None
 
 
 async def stream_agent_response(
@@ -497,6 +501,7 @@ async def stream_agent_response(
     """
     current_item_id = None
     current_tool_call = None
+    ids_by_name: dict[str, tuple[str, str]] = {}
     ctx = context
     thread = context.thread
     queue_iterator = _AsyncQueueIterator(context._events)
@@ -573,12 +578,14 @@ async def stream_agent_response(
             if event.type == "run_item_stream_event":
                 event = event.item
                 if event.type == "tool_call_item":
-                    current_tool_call, current_item_id = _function_call_metadata(
+                    name, current_tool_call, current_item_id = _function_call_metadata(
                         event.raw_item
                     )
                     if current_tool_call:
                         assert current_item_id
                         produced_items.add(current_item_id)
+                        if name:
+                            ids_by_name[name] = (current_tool_call, current_item_id)
                 continue
 
             if event.type != "raw_response_event":
@@ -587,7 +594,9 @@ async def stream_agent_response(
 
             # Handle Responses events
             event = event.data
-            if event.type == "response.content_part.added":
+            if event.type == "response.created":
+                ids_by_name.clear()
+            elif event.type == "response.content_part.added":
                 if event.part.type == "reasoning_text":
                     continue
                 content = await _convert_content(event.part, converter)
@@ -815,6 +824,16 @@ async def stream_agent_response(
         )
 
     if context.client_tool_call:
+        # A server tool can follow the client tool in the same response. The
+        # callback can also have a different name from the tool that stopped the run.
+        tool_name = context.client_tool_call.name
+        behavior = result.current_agent.tool_use_behavior
+        if isinstance(behavior, dict):
+            stop_names = ids_by_name.keys() & behavior.get("stop_at_tool_names", [])
+            if len(stop_names) == 1:
+                tool_name = stop_names.pop()
+        if tool_name in ids_by_name:
+            current_tool_call, current_item_id = ids_by_name[tool_name]
         yield ThreadItemDoneEvent(
             item=ClientToolCallItem(
                 id=current_item_id

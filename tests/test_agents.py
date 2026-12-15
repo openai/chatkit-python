@@ -21,6 +21,7 @@ from agents import (
     RunItemStreamEvent,
     Runner,
     RunResultStreaming,
+    StopAtTools,
     StreamEvent,
     ToolCallItem,
 )
@@ -313,46 +314,91 @@ async def test_returns_widget_full_replace_generator():
     )
 
 
-async def test_client_tool_call_uses_raw_function_call_id():
-    context = AgentContext(
-        previous_response_id=None,
-        thread=thread,
-        store=mock_store,
-        request_context=None,
-        client_tool_call=ClientToolCall(name="get_selection", arguments={}),
-    )
-    result = make_result()
-    raw_item = ResponseFunctionToolCall(
-        id="fc_123",
+def _function_call_event(
+    agent: Agent, name: str, *, as_dict: bool = False
+) -> RunItemStreamEvent:
+    call = ResponseFunctionToolCall(
+        id=f"fc_{name}",
         type="function_call",
-        call_id="call_123",
-        name="get_selection",
+        call_id=f"call_{name}",
+        name=name,
         arguments="{}",
         status="completed",
     )
-    result.add_event(
-        RunItemStreamEvent(
-            name="tool_called",
-            item=ToolCallItem(
-                agent=Agent("Assistant"),
-                raw_item=raw_item,
-            ),
-        )
+    return RunItemStreamEvent(
+        name="tool_called",
+        item=ToolCallItem(
+            agent=agent,
+            raw_item=call.model_dump() if as_dict else call,
+        ),
+    )
+
+
+async def _pending_client_call(
+    result: RunResult, callback: str = "get_selection"
+) -> ClientToolCallItem:
+    context = AgentContext(
+        thread=thread,
+        store=mock_store,
+        request_context=None,
+        client_tool_call=ClientToolCall(name=callback, arguments={"project": 1}),
     )
     result.done()
+    (event,) = await all_events(stream_agent_response(context, result))
+    assert isinstance(event, ThreadItemDoneEvent)
+    assert isinstance(event.item, ClientToolCallItem)
+    assert event.item.name == callback
+    assert event.item.arguments == {"project": 1}
+    return event.item
 
-    events = await all_events(
-        stream_agent_response(
-            context=context,
-            result=result,
+
+@pytest.mark.parametrize("as_dict", [False, True], ids=["typed", "dict"])
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["get_selection"],
+        ["get_selection", "get_color"],
+        ["get_color", "get_selection"],
+    ],
+    ids=["client-only", "client-first", "server-first"],
+)
+async def test_client_tool_call_uses_raw_function_call_id(
+    names: list[str], as_dict: bool
+):
+    result = make_result()
+    for name in names:
+        result.add_event(
+            _function_call_event(result.current_agent, name, as_dict=as_dict)
         )
-    )
 
-    assert len(events) == 1
-    assert isinstance(events[0], ThreadItemDoneEvent)
-    assert isinstance(events[0].item, ClientToolCallItem)
-    assert events[0].item.id == "fc_123"
-    assert events[0].item.call_id == "call_123"
+    item = await _pending_client_call(result)
+    assert item.id == "fc_get_selection"
+    assert item.call_id == "call_get_selection"
+
+
+@pytest.mark.parametrize("callback", ["read_selection", "get_color"])
+async def test_client_tool_alias_uses_the_stop_tool_ids(callback: str):
+    result = make_result()
+    result.current_agent.tool_use_behavior = StopAtTools(
+        stop_at_tool_names=["get_selection"]
+    )
+    result.add_event(_function_call_event(result.current_agent, "get_selection"))
+    result.add_event(_function_call_event(result.current_agent, "get_color"))
+
+    item = await _pending_client_call(result, callback)
+    assert item.id == "fc_get_selection"
+    assert item.call_id == "call_get_selection"
+
+
+async def test_client_tool_alias_does_not_match_an_earlier_response():
+    result = make_result()
+    result.add_event(_function_call_event(result.current_agent, "get_color"))
+    result.add_event(RawResponsesStreamEvent(data=Mock(type="response.created")))
+    result.add_event(_function_call_event(result.current_agent, "get_selection"))
+
+    item = await _pending_client_call(result, "get_color")
+    assert item.id == "fc_get_selection"
+    assert item.call_id == "call_get_selection"
 
 
 async def test_accumulate_text():
