@@ -2,7 +2,7 @@ import asyncio
 import base64
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime
 from typing import (
     Any,
@@ -13,6 +13,7 @@ from typing import (
 )
 
 import agents
+import anyio
 from agents.models.chatcmpl_helpers import (
     HEADERS_OVERRIDE as chat_completions_headers_override,
 )
@@ -25,7 +26,13 @@ from typing_extensions import TypeVar, assert_never
 from chatkit.errors import CustomStreamError, StreamError
 
 from .logger import logger
-from .store import AttachmentStore, Store, StoreItemType, default_generate_id
+from .store import (
+    AttachmentStore,
+    NotFoundError,
+    Store,
+    StoreItemType,
+    default_generate_id,
+)
 from .types import (
     Action,
     AssistantMessageContent,
@@ -96,6 +103,7 @@ from .widgets import WidgetComponent, WidgetComponentBase, WidgetRoot
 
 DEFAULT_PAGE_SIZE = 20
 DEFAULT_ERROR_MESSAGE = "An error occurred when generating a response."
+_CANCELLATION_CLEANUP_TIMEOUT = 5.0
 
 
 def diff_widget(
@@ -852,6 +860,7 @@ class ChatKitServer(ABC, Generic[TContext]):
         # Keep track of items that were streamed but not yet saved
         # so that we can persist them when the stream is cancelled.
         pending_items: dict[str, ThreadItem] = {}
+        writing_item_id: str | None = None
 
         try:
             with agents_sdk_user_agent_override():
@@ -863,19 +872,24 @@ class ChatKitServer(ABC, Generic[TContext]):
 
                     match event:
                         case ThreadItemDoneEvent():
+                            writing_item_id = event.item.id
                             await self.store.add_thread_item(
                                 thread.id, event.item, context=context
                             )
+                            writing_item_id = None
                             pending_items.pop(event.item.id, None)
                         case ThreadItemRemovedEvent():
+                            # A disconnect during deletion must not reinsert the item.
+                            pending_items.pop(event.item_id, None)
                             await self.store.delete_thread_item(
                                 thread.id, event.item_id, context=context
                             )
-                            pending_items.pop(event.item_id, None)
                         case ThreadItemReplacedEvent():
+                            writing_item_id = event.item.id
                             await self.store.save_item(
                                 thread.id, event.item, context=context
                             )
+                            writing_item_id = None
                             pending_items.pop(event.item.id, None)
                         case ThreadItemUpdatedEvent():
                             # Keep pending assistant message and workflow items up to date
@@ -906,9 +920,27 @@ class ChatKitServer(ABC, Generic[TContext]):
                     await self.store.save_thread(thread, context=context)
                     yield ThreadUpdatedEvent(thread=self._to_thread_response(thread))
         except asyncio.CancelledError:
-            await self.handle_stream_cancelled(
-                thread, list(pending_items.values()), context
-            )
+            # Starlette cancels the entire AnyIO scope on disconnect, so the
+            # next store await is cancelled too. Shield cleanup in that case
+            # without imposing a timeout on plain asyncio cancellation.
+            with (
+                anyio.move_on_after(_CANCELLATION_CLEANUP_TIMEOUT, shield=True)
+                if anyio.current_effective_deadline() == float("-inf")
+                else nullcontext()
+            ) as cleanup:
+                # A store can commit before its await returns. Keep the saved
+                # version instead of inserting the partial message a second time.
+                if writing_item_id is not None and writing_item_id in pending_items:
+                    with suppress(NotFoundError):
+                        await self.store.load_item(
+                            thread.id, writing_item_id, context=context
+                        )
+                        pending_items.pop(writing_item_id)
+                await self.handle_stream_cancelled(
+                    thread, list(pending_items.values()), context
+                )
+            if cleanup is not None and cleanup.cancel_called:
+                logger.warning("Stream cancellation cleanup exceeded its time budget")
             raise
         except CustomStreamError as e:
             yield ErrorEvent(

@@ -7,7 +7,9 @@ from datetime import datetime
 from typing import Any, AsyncIterator, Callable, cast
 from unittest.mock import AsyncMock
 
+import anyio
 import pytest
+from fastapi.responses import StreamingResponse
 from helpers.mock_store import SQLiteStore
 from pydantic import AnyUrl, TypeAdapter
 
@@ -338,6 +340,169 @@ async def test_stream_cancellation_persists_pending_assistant_message_and_hidden
         )
         assert assistant_message_item.type == "assistant_message"
         assert assistant_message_item.content[0].text == "Hello, World!"
+
+
+@pytest.fixture
+def stop_request() -> ThreadsCreateReq:
+    return ThreadsCreateReq(
+        params=ThreadCreateParams(
+            input=UserMessageInput(
+                content=[UserMessageTextContent(text="Hi")],
+                attachments=[],
+                inference_options=InferenceOptions(),
+            )
+        )
+    )
+
+
+@pytest.mark.parametrize("suspend_on", ["assistant_message", "sdk_hidden_context"])
+async def test_disconnect_persists_partial_reply_with_async_store(
+    monkeypatch, stop_request, suspend_on
+):
+    sent = asyncio.Event()
+    thread_id = ""
+
+    async def responder(thread, input, context):
+        nonlocal thread_id
+        thread_id = thread.id
+        yield ThreadItemAddedEvent(
+            item=AssistantMessageItem(
+                id="partial",
+                thread_id=thread.id,
+                created_at=datetime.now(),
+                content=[AssistantMessageContent(text="Hello")],
+            )
+        )
+        # StreamingResponse has sent the partial reply and requested the next event.
+        sent.set()
+        await asyncio.Event().wait()
+
+    async def receive():
+        await sent.wait()
+        return {"type": "http.disconnect"}
+
+    with make_server(responder) as server:
+        add_item = server.store.add_thread_item
+
+        async def add_with_io(thread_id, item, context):
+            # The SQLite fixture normally completes both writes without suspending.
+            if item.type == suspend_on:
+                await asyncio.sleep(0)
+            await add_item(thread_id, item, context)
+
+        monkeypatch.setattr(server.store, "add_thread_item", add_with_io)
+        stream = await server.process(stop_request.model_dump_json(), DEFAULT_CONTEXT)
+        assert isinstance(stream, StreamingResult)
+        response = StreamingResponse(stream, media_type="text/event-stream")
+        await asyncio.wait_for(
+            response(
+                {"type": "http", "asgi": {"spec_version": "2.3"}}, receive, AsyncMock()
+            ),
+            timeout=5,
+        )
+
+        items = await server.store.load_thread_items(
+            thread_id, None, 10, "asc", DEFAULT_CONTEXT
+        )
+        assert [item.type for item in items.data] == [
+            "user_message",
+            "assistant_message",
+            "sdk_hidden_context",
+        ]
+        reply = items.data[1]
+        assert isinstance(reply, AssistantMessageItem)
+        assert reply.content[0].text == "Hello"
+
+
+@pytest.mark.parametrize(
+    "interrupt_at, expected_text",
+    [
+        ("before_insert", "Hello"),
+        ("after_insert", "Hello!"),
+        ("replace", "Hello!"),
+        ("remove", None),
+    ],
+)
+async def test_stream_cancellation_during_item_write(
+    monkeypatch, stop_request, interrupt_at, expected_text
+):
+    thread_id = ""
+
+    async def responder(thread, input, context):
+        nonlocal thread_id
+        thread_id = thread.id
+        item = AssistantMessageItem(
+            id="reply",
+            thread_id=thread.id,
+            created_at=datetime.now(),
+            content=[AssistantMessageContent(text="Hello")],
+        )
+        yield ThreadItemAddedEvent(item=item)
+        item.content[0].text = "Hello!"
+        if interrupt_at == "remove":
+            yield ThreadItemRemovedEvent(item_id=item.id)
+        elif interrupt_at == "replace":
+            yield ThreadItemReplacedEvent(item=item)
+        else:
+            yield ThreadItemDoneEvent(item=item)
+
+    with make_server(responder) as server:
+        add_item = server.store.add_thread_item
+
+        async def write(thread_id, item, context):
+            if item.type != "assistant_message" or scope.cancel_called:
+                await add_item(thread_id, item, context)
+                return
+            if interrupt_at != "before_insert":
+                await add_item(thread_id, item, context)
+            scope.cancel()
+            await asyncio.sleep(0)
+
+        async def remove(thread_id, item_id, context):
+            scope.cancel()
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(server.store, "add_thread_item", write)
+        monkeypatch.setattr(server.store, "save_item", write)
+        monkeypatch.setattr(server.store, "delete_thread_item", remove)
+        with anyio.CancelScope() as scope, pytest.raises(asyncio.CancelledError):
+            await server.process_streaming(stop_request)
+
+        items = await server.store.load_thread_items(
+            thread_id, None, 10, "asc", DEFAULT_CONTEXT
+        )
+        assert items.data[-1].type == "sdk_hidden_context"
+        assert [
+            item.content[0].text
+            for item in items.data
+            if item.type == "assistant_message"
+        ] == ([] if expected_text is None else [expected_text])
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_stream_cancellation_only_limits_cleanup_in_cancelled_scope(
+    monkeypatch, stop_request, caplog, scoped
+):
+    completed = False
+
+    async def cleanup(*args):
+        nonlocal completed
+        await asyncio.sleep(0)
+        completed = True
+
+    async def responder(thread, input, context):
+        yield ThreadUpdatedEvent(thread=thread)
+        if scoped:
+            scope.cancel()
+        raise asyncio.CancelledError("stop")
+
+    monkeypatch.setattr("chatkit.server._CANCELLATION_CLEANUP_TIMEOUT", 0)
+    with make_server(responder) as server, anyio.CancelScope() as scope:
+        monkeypatch.setattr(server, "handle_stream_cancelled", cleanup)
+        with pytest.raises(asyncio.CancelledError, match="stop"):
+            await server.process_streaming(stop_request)
+    assert completed is not scoped
+    assert ("exceeded its time budget" in caplog.text) is scoped
 
 
 async def test_stream_cancellation_does_not_persist_pending_empty_assistant_message():
