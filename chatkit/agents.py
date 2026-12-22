@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections import defaultdict
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import datetime, timezone
 from inspect import cleandoc
 from typing import (
     Annotated,
@@ -107,6 +107,12 @@ class _QueueCompleteSentinel: ...
 TContext = TypeVar("TContext")
 
 
+def _workflow_duration(created_at: datetime) -> DurationSummary:
+    # Stores can return aware timestamps even though local workflows start naive.
+    now = datetime.now(timezone.utc if created_at.tzinfo is not None else None)
+    return DurationSummary(duration=int((now - created_at).total_seconds()))
+
+
 class AgentContext(BaseModel, Generic[TContext]):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -156,10 +162,9 @@ class AgentContext(BaseModel, Generic[TContext]):
         if summary is not None:
             self.workflow_item.workflow.summary = summary
         elif self.workflow_item.workflow.summary is None:
-            # If no summary was set or provided, set a basic work summary
-            delta = datetime.now() - self.workflow_item.created_at
-            duration = int(delta.total_seconds())
-            self.workflow_item.workflow.summary = DurationSummary(duration=duration)
+            self.workflow_item.workflow.summary = _workflow_duration(
+                self.workflow_item.created_at
+            )
         self.workflow_item.workflow.expanded = expanded
         await self.stream(ThreadItemDoneEvent(item=self.workflow_item))
         self.workflow_item = None
@@ -529,10 +534,8 @@ async def stream_agent_response(
     def end_workflow(item: WorkflowItem):
         if item == ctx.workflow_item:
             ctx.workflow_item = None
-        delta = datetime.now() - item.created_at
-        duration = int(delta.total_seconds())
         if item.workflow.summary is None:
-            item.workflow.summary = DurationSummary(duration=duration)
+            item.workflow.summary = _workflow_duration(item.created_at)
         # Default to closing all workflows
         # To keep a workflow open on completion, close it explicitly with
         # AgentContext.end_workflow(expanded=True)
