@@ -47,6 +47,7 @@ from openai.types.responses.response_output_text import (
 from pydantic import BaseModel, ConfigDict, SkipValidation, TypeAdapter
 from typing_extensions import assert_never
 
+from ._file_citations import FileCitationText
 from .server import stream_widget
 from .store import Store, StoreItemType
 from .types import (
@@ -416,17 +417,21 @@ _DEFAULT_RESPONSE_STREAM_CONVERTER = ResponseStreamConverter()
 
 
 async def _convert_content(
-    content: Content, converter: ResponseStreamConverter
+    content: Content,
+    converter: ResponseStreamConverter,
+    *,
+    stream: FileCitationText | None = None,
 ) -> AssistantMessageContent:
     if content.type == "output_text":
         annotations = [
             await _convert_annotation(annotation, converter)
             for annotation in content.annotations
         ]
-        annotations = [a for a in annotations if a is not None]
+        citations = stream or FileCitationText()
+        text = citations.append(content.text, final=stream is None)
         return AssistantMessageContent(
-            text=content.text,
-            annotations=annotations,
+            text=text,
+            annotations=[citations.adjust(a) for a in annotations if a is not None],
         )
     else:
         return AssistantMessageContent(
@@ -502,6 +507,9 @@ async def stream_agent_response(
     queue_iterator = _AsyncQueueIterator(context._events)
     produced_items = set()
     streaming_thought: None | StreamingThoughtTracker = None
+    text_parts: defaultdict[str, defaultdict[int, FileCitationText]] = defaultdict(
+        lambda: defaultdict(FileCitationText)
+    )
     # item_id -> content_index -> annotation count
     item_annotation_count: defaultdict[str, defaultdict[int, int]] = defaultdict(
         lambda: defaultdict(int)
@@ -590,7 +598,9 @@ async def stream_agent_response(
             if event.type == "response.content_part.added":
                 if event.part.type == "reasoning_text":
                     continue
-                content = await _convert_content(event.part, converter)
+                part = FileCitationText()
+                text_parts[event.item_id][event.content_index] = part
+                content = await _convert_content(event.part, converter, stream=part)
                 yield ThreadItemUpdatedEvent(
                     item_id=event.item_id,
                     update=AssistantMessageContentPartAdded(
@@ -599,20 +609,27 @@ async def stream_agent_response(
                     ),
                 )
             elif event.type == "response.output_text.delta":
+                part = text_parts[event.item_id][event.content_index]
+                delta = part.append(event.delta)
+                if not delta:
+                    continue
                 yield ThreadItemUpdatedEvent(
                     item_id=event.item_id,
                     update=AssistantMessageContentPartTextDelta(
                         content_index=event.content_index,
-                        delta=event.delta,
+                        delta=delta,
                     ),
                 )
             elif event.type == "response.output_text.done":
+                # The done event contains a full snapshot, independent of the deltas.
+                part = FileCitationText()
+                text_parts[event.item_id][event.content_index] = part
                 yield ThreadItemUpdatedEvent(
                     item_id=event.item_id,
                     update=AssistantMessageContentPartDone(
                         content_index=event.content_index,
                         content=AssistantMessageContent(
-                            text=event.text,
+                            text=part.append(event.text, final=True),
                             annotations=[],
                         ),
                     ),
@@ -620,6 +637,8 @@ async def stream_agent_response(
             elif event.type == "response.output_text.annotation.added":
                 annotation = await _convert_annotation(event.annotation, converter)
                 if annotation:
+                    part = text_parts[event.item_id][event.content_index]
+                    annotation = part.adjust(annotation)
                     # Manually track annotation indices per content part in case we drop an annotation that
                     # we can't convert to our internal representation (e.g. missing filename).
                     annotation_index = item_annotation_count[event.item_id][
@@ -658,8 +677,10 @@ async def stream_agent_response(
                             id=item.id,
                             thread_id=thread.id,
                             content=[
-                                await _convert_content(c, converter)
-                                for c in item.content
+                                await _convert_content(
+                                    c, converter, stream=text_parts[item.id][i]
+                                )
+                                for i, c in enumerate(item.content)
                             ],
                             created_at=datetime.now(),
                         ),
@@ -763,6 +784,7 @@ async def stream_agent_response(
             elif event.type == "response.output_item.done":
                 item = event.item
                 if item.type == "message":
+                    text_parts.pop(item.id, None)
                     produced_items.add(item.id)
                     yield ThreadItemDoneEvent(
                         item=AssistantMessageItem(
@@ -790,6 +812,17 @@ async def stream_agent_response(
                     yield ThreadItemDoneEvent(item=ctx.generated_image_item)
 
                     ctx.generated_image_item = None
+
+        # Preserve incomplete literal prefixes if a stream ends without a snapshot.
+        for item_id, parts in text_parts.items():
+            for content_index, part in parts.items():
+                if part.pending:
+                    yield ThreadItemUpdatedEvent(
+                        item_id=item_id,
+                        update=AssistantMessageContentPartTextDelta(
+                            content_index=content_index, delta=part.pending
+                        ),
+                    )
 
     except (InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered):
         for item_id in produced_items:

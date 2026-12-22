@@ -1042,6 +1042,158 @@ async def test_event_mapping(raw_event, expected_event):
         assert events == []
 
 
+async def test_file_citation_markers_in_streamed_and_completed_text():
+    context = AgentContext(thread=thread, store=mock_store, request_context=None)
+    result = make_result()
+    marker = "\ue200filecite\ue202turn4file2\ue202turn10file3\ue201"
+    raw = f"One{marker} two"
+    citation = ResponsesAnnotationFileCitation(
+        type="file_citation",
+        file_id="file_1",
+        filename="one.pdf",
+        index=3 + len(marker),
+    )
+
+    def emit(kind, **kwargs):
+        result.add_event(
+            RawResponsesStreamEvent(
+                data=Mock(type=f"response.{kind}", item_id="msg", **kwargs)
+            )
+        )
+
+    # The opening delimiter, reference and closing delimiter can arrive
+    # separately, with another content part interleaved.
+    emit("output_text.delta", content_index=0, delta="One\ue200")
+    emit("output_text.delta", content_index=1, delta="Other")
+    for char in marker[1:]:
+        emit("output_text.delta", content_index=0, delta=char)
+    emit("output_text.annotation.added", content_index=0, annotation=citation)
+    emit("output_text.delta", content_index=0, delta=" two")
+    emit("output_text.done", content_index=0, text=raw)
+    part = ResponseOutputText(type="output_text", text=raw, annotations=[citation])
+    emit(
+        "output_item.done",
+        item=ResponseOutputMessage(
+            id="msg",
+            type="message",
+            role="assistant",
+            status="completed",
+            content=[part],
+        ),
+    )
+    result.done()
+
+    events = await all_events(stream_agent_response(context, result))
+    assert [
+        (e.update.content_index, e.update.delta)
+        for e in events
+        if isinstance(e, ThreadItemUpdatedEvent)
+        and isinstance(e.update, AssistantMessageContentPartTextDelta)
+    ] == [(0, "One"), (1, "Other"), (0, " two")]
+    expected = Annotation(
+        source=FileSource(filename="one.pdf", title="one.pdf"), index=3
+    )
+    assert events[2] == ThreadItemUpdatedEvent(
+        item_id="msg",
+        update=AssistantMessageContentPartAnnotationAdded(
+            content_index=0, annotation_index=0, annotation=expected
+        ),
+    )
+    assert events[4] == ThreadItemUpdatedEvent(
+        item_id="msg",
+        update=AssistantMessageContentPartDone(
+            content_index=0,
+            content=AssistantMessageContent(text="One two", annotations=[]),
+        ),
+    )
+    assert isinstance(events[5], ThreadItemDoneEvent)
+    assert isinstance(events[5].item, AssistantMessageItem)
+    assert events[5].item.content == [
+        AssistantMessageContent(text="One two", annotations=[expected])
+    ]
+    assert part.text == raw
+    assert citation.index == 3 + len(marker)
+
+
+async def test_file_citation_markers_preserve_literal_text_and_other_sources():
+    context = AgentContext(thread=thread, store=mock_store, request_context=None)
+    result = make_result()
+    marker = "\ue200filecite\ue202turn0file12\ue201"
+    literal = "filecite turn4file2 \ue200other\ue201 \ue200filecite\ue202invalid\ue201"
+    raw = f"{marker}{literal}{marker} end"
+    part = ResponseOutputText(
+        type="output_text",
+        text=raw,
+        annotations=[
+            ResponsesAnnotationURLCitation(
+                type="url_citation",
+                url="https://example.org",
+                title="Example",
+                start_index=len(raw) - 3,
+                end_index=len(raw),
+            )
+        ],
+    )
+    result.add_event(
+        RawResponsesStreamEvent(
+            data=ResponseContentPartAddedEvent(
+                type="response.content_part.added",
+                part=part,
+                content_index=0,
+                item_id="msg",
+                output_index=0,
+                sequence_number=0,
+            )
+        )
+    )
+    result.done()
+
+    assert await all_events(stream_agent_response(context, result)) == [
+        ThreadItemUpdatedEvent(
+            item_id="msg",
+            update=AssistantMessageContentPartAdded(
+                content_index=0,
+                content=AssistantMessageContent(
+                    text=f"{literal} end",
+                    annotations=[
+                        Annotation(
+                            source=URLSource(
+                                url="https://example.org", title="Example"
+                            ),
+                            index=len(literal) + 4,
+                        )
+                    ],
+                ),
+            ),
+        )
+    ]
+
+
+async def test_incomplete_file_citation_prefix_is_preserved_without_done_event():
+    context = AgentContext(thread=thread, store=mock_store, request_context=None)
+    result = make_result()
+    for chunk in ["A\ue200file", "cite\ue202turn1"]:
+        result.add_event(
+            RawResponsesStreamEvent(
+                data=Mock(
+                    type="response.output_text.delta",
+                    item_id="msg",
+                    content_index=0,
+                    delta=chunk,
+                )
+            )
+        )
+    result.done()
+
+    events = await all_events(stream_agent_response(context, result))
+    assert [
+        e.update.delta
+        for e in events
+        if isinstance(e, ThreadItemUpdatedEvent)
+        and isinstance(e.update, AssistantMessageContentPartTextDelta)
+    ] == ["A", "\ue200filecite\ue202turn1"]
+
+
 async def test_stream_agent_response_emits_annotation_added_events():
     context = AgentContext(
         previous_response_id=None, thread=thread, store=mock_store, request_context=None
