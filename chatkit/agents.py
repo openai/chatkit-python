@@ -438,10 +438,13 @@ async def _convert_content(
 async def _convert_annotation(
     raw_annotation: object, converter: ResponseStreamConverter
 ) -> Annotation | None:
-    # There is a bug in the OpenAPI client that sometimes parses the annotation delta event into the wrong class
-    # resulting into annotation being a dict or untyped object instead instead of a ResponsesAnnotation
+    if raw_annotation is None:
+        return None
+
+    # Stream events can carry a different SDK model with the same fields as
+    # the completed annotation expected by the converter.
     annotation = TypeAdapter[ResponsesAnnotation](ResponsesAnnotation).validate_python(
-        raw_annotation
+        raw_annotation, from_attributes=True
     )
 
     if annotation.type == "file_citation":
