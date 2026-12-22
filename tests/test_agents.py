@@ -3,6 +3,7 @@ import json
 from collections.abc import AsyncIterator
 from datetime import datetime
 from importlib import import_module
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock
 
@@ -54,6 +55,9 @@ from openai.types.responses.response_output_text import (
 )
 from openai.types.responses.response_output_text import (
     ResponseOutputText,
+)
+from openai.types.responses.response_output_text_annotation_added_event import (
+    ResponseOutputTextAnnotationAddedEvent,
 )
 from openai.types.responses.response_text_delta_event import ResponseTextDeltaEvent
 from openai.types.responses.response_text_done_event import ResponseTextDoneEvent
@@ -1210,6 +1214,51 @@ async def test_stream_agent_response_annotation_added_normalizes_annotations():
                 ),
             ),
         ),
+    ]
+
+
+async def test_streamed_file_citation_after_null_annotation():
+    context = AgentContext(thread=thread, store=mock_store, request_context=None)
+    result = make_result()
+    citation = {
+        "type": "file_citation",
+        "file_id": "file_123",
+        "filename": "report.pdf",
+        "index": 6,
+    }
+
+    # SDK 2.x leaves the payload as a dict, while 3.x builds an event-specific
+    # model distinct from the one used in completed messages.
+    for index, payload in enumerate([None, citation]):
+        event = ResponseOutputTextAnnotationAddedEvent.model_validate({
+            "type": "response.output_text.annotation.added",
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "annotation_index": index,
+            "sequence_number": index,
+            "annotation": payload,
+        })
+        if isinstance(event.annotation, dict):
+            # Exercise attribute-based conversion on the locked 2.x SDK too.
+            event = event.model_copy(
+                update={"annotation": SimpleNamespace(**event.annotation)}
+            )
+        result.add_event(RawResponsesStreamEvent(data=event))
+    result.done()
+
+    assert await all_events(stream_agent_response(context, result)) == [
+        ThreadItemUpdatedEvent(
+            item_id="msg_1",
+            update=AssistantMessageContentPartAnnotationAdded(
+                content_index=0,
+                annotation_index=0,
+                annotation=Annotation(
+                    source=FileSource(filename="report.pdf", title="report.pdf"),
+                    index=6,
+                ),
+            ),
+        )
     ]
 
 
