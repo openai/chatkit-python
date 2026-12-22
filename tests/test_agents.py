@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from typing import cast
 from unittest.mock import AsyncMock, Mock
@@ -1988,17 +1988,36 @@ async def test_workflow_ends_on_message():
         pass
 
 
-async def test_existing_workflow_summary_not_overwritten_on_automatic_end():
-    context = AgentContext(
-        previous_response_id=None, thread=thread, store=mock_store, request_context=None
-    )
-    result = make_result()
-    context.workflow_item = WorkflowItem(
+async def test_end_workflow_with_aware_timestamp():
+    item = WorkflowItem(
         id="wf_1",
-        created_at=datetime.now(),
-        workflow=Workflow(type="custom", tasks=[], summary=CustomSummary(title="Test")),
+        created_at=datetime.now(timezone(timedelta(hours=5))) - timedelta(minutes=1),
+        workflow=Workflow(type="custom", tasks=[]),
         thread_id=thread.id,
     )
+    context = AgentContext(
+        thread=thread, store=mock_store, request_context=None, workflow_item=item
+    )
+
+    await context.end_workflow()
+
+    assert isinstance(item.workflow.summary, DurationSummary)
+    elapsed = datetime.now(timezone.utc) - item.created_at
+    assert 60 <= item.workflow.summary.duration <= elapsed.total_seconds()
+
+
+@pytest.mark.parametrize("summary", [None, CustomSummary(title="Test")])
+async def test_automatic_end_of_stored_workflow(summary):
+    item = WorkflowItem(
+        id="wf_1",
+        created_at=datetime.now(timezone.utc),
+        workflow=Workflow(type="custom", tasks=[], summary=summary),
+        thread_id=thread.id,
+    )
+    store = Mock()
+    store.load_thread_items = AsyncMock(return_value=Page(data=[item]))
+    context = AgentContext(thread=thread, store=store, request_context=None)
+    result = make_result()
 
     result.add_event(
         RawResponsesStreamEvent(
@@ -2026,7 +2045,10 @@ async def test_existing_workflow_summary_not_overwritten_on_automatic_end():
     assert isinstance(event, ThreadItemDoneEvent)
     assert context.workflow_item is None
     assert event.item.type == "workflow"
-    assert event.item.workflow.summary == CustomSummary(title="Test")
+    if summary is None:
+        assert isinstance(event.item.workflow.summary, DurationSummary)
+    else:
+        assert event.item.workflow.summary == summary
 
     try:
         while True:
