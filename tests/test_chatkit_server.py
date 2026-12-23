@@ -40,6 +40,7 @@ from chatkit.types import (
     CustomTask,
     FeedbackKind,
     FileAttachment,
+    HiddenContextItem,
     ImageAttachment,
     InferenceOptions,
     InputTranscribeParams,
@@ -51,6 +52,7 @@ from chatkit.types import (
     LockedStatus,
     Page,
     ProgressUpdateEvent,
+    SDKHiddenContextItem,
     StructuredInputAnswerSubmission,
     StructuredInputFreeform,
     StructuredInputItem,
@@ -935,6 +937,49 @@ async def test_list_threads_response():
         assert len(threads.data) == 5
         assert threads.has_more is False
         assert not threads.after
+
+
+@pytest.mark.parametrize(
+    "req",
+    [
+        ItemsListReq(params=ItemsListParams(thread_id="th_1")),
+        ThreadsGetByIdReq(params=ThreadGetByIdParams(thread_id="th_1")),
+    ],
+)
+async def test_filtering_hidden_context_preserves_store_page(monkeypatch, req):
+    now = datetime.now()
+    thread = ThreadMetadata(id="th_1", created_at=now)
+    cached = Page[ThreadItem](
+        data=[
+            AssistantMessageItem(
+                id="msg",
+                thread_id=thread.id,
+                created_at=now,
+                content=[AssistantMessageContent(text="Hello")],
+            ),
+            HiddenContextItem(
+                id="hidden", thread_id=thread.id, created_at=now, content="context"
+            ),
+            SDKHiddenContextItem(
+                id="sdk", thread_id=thread.id, created_at=now, content="interrupted"
+            ),
+        ],
+        has_more=True,
+        after="cursor",
+    )
+    with make_server() as server:
+        await server.store.save_thread(thread, DEFAULT_CONTEXT)
+        monkeypatch.setattr(
+            server.store, "load_thread_items", AsyncMock(return_value=cached)
+        )
+        result = await server.process_non_streaming(req)
+
+    payload = json.loads(result.json)
+    page = payload["items"] if isinstance(req, ThreadsGetByIdReq) else payload
+    assert [item["id"] for item in page["data"]] == ["msg"]
+    assert page["has_more"] is True
+    assert page["after"] == "cursor"
+    assert [item.id for item in cached.data] == ["msg", "hidden", "sdk"]
 
 
 async def test_list_items_response():

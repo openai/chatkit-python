@@ -505,13 +505,7 @@ class ChatKitServer(ABC, Generic[TContext]):
                     after=items_list_params.after,
                     context=context,
                 )
-                # filter out hidden context items
-                items.data = [
-                    item
-                    for item in items.data
-                    if not isinstance(item, (HiddenContextItem, SDKHiddenContextItem))
-                ]
-                return self._serialize(items)
+                return self._serialize(self._to_items_response(items))
             case ThreadsUpdateReq():
                 thread = await self.store.load_thread(
                     request.params.thread_id, context=context
@@ -1046,12 +1040,21 @@ class ChatKitServer(ABC, Generic[TContext]):
             context={"exclude_metadata": True},
         ).encode("utf-8")
 
-    def _to_thread_response(self, thread: ThreadMetadata | Thread) -> Thread:
-        def is_hidden(item: ThreadItem) -> bool:
-            return isinstance(item, (HiddenContextItem, SDKHiddenContextItem))
+    def _to_items_response(self, items: Page[ThreadItem]) -> Page[ThreadItem]:
+        # A store may reuse the same page when building the next agent input.
+        visible = [
+            item
+            for item in items.data
+            if not isinstance(item, (HiddenContextItem, SDKHiddenContextItem))
+        ]
+        return items.model_copy(update={"data": visible})
 
-        items = thread.items if isinstance(thread, Thread) else Page()
-        items.data = [item for item in items.data if not is_hidden(item)]
+    def _to_thread_response(self, thread: ThreadMetadata | Thread) -> Thread:
+        items = (
+            self._to_items_response(thread.items)
+            if isinstance(thread, Thread)
+            else Page()
+        )
 
         return Thread(
             id=thread.id,
