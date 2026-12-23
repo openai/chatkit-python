@@ -2033,3 +2033,42 @@ async def test_existing_workflow_summary_not_overwritten_on_automatic_end():
             await anext(stream)
     except StopAsyncIteration:
         pass
+
+
+async def test_merge_generators_cancels_pending_tasks_on_early_close():
+    import asyncio
+    import gc
+    from chatkit.agents import _merge_generators
+
+    loop = asyncio.get_running_loop()
+    exceptions: list[dict[str, object]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: exceptions.append(ctx))
+
+    cancelled = False
+
+    async def fast():
+        yield "first"
+        await asyncio.sleep(10)
+
+    async def slow():
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(10)
+            yield "second"
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    try:
+        merged = _merge_generators(fast(), slow())
+        assert await anext(merged) == "first"
+        await merged.aclose()
+        del merged
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(prev_handler)
+
+    assert cancelled is True
+    assert exceptions == []
