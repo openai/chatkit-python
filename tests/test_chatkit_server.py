@@ -2039,6 +2039,20 @@ async def test_returns_widget_item_generator_full_replace():
     assert events[2].item.widget == Card(children=[Text(id="text", value="World")])
 
 
+async def test_widget_generator_without_widgets_streams_nothing():
+    thread = ThreadMetadata(
+        id="test-thread-id", title="Test thread", metadata={}, created_at=datetime.now()
+    )
+
+    async def widget_generator(show_widget: bool):
+        if show_widget:
+            yield Card(children=[Text(id="text", value="Hello")])
+
+    events = [event async for event in stream_widget(thread, widget_generator(False))]
+
+    assert events == []
+
+
 async def test_delete_thread():
     with make_server() as server:
         events = await server.process_streaming(
