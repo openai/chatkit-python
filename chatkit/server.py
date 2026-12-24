@@ -223,7 +223,11 @@ async def stream_widget(
         )
         return
 
-    initial_state = await widget.__anext__()
+    try:
+        initial_state = await widget.__anext__()
+    except StopAsyncIteration:
+        # The generator finished without yielding a widget: nothing to stream.
+        return
 
     item = WidgetItem(
         id=item_id,
