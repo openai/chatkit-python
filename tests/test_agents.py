@@ -1334,6 +1334,51 @@ async def test_custom_annotation_conversion_used_by_stream_agent_response():
     assert converter.calls == ["file_citation", "url_citation"]
 
 
+@pytest.mark.parametrize("reasoning", [False, True])
+async def test_queued_workflow_events_keep_their_original_state(reasoning: bool):
+    context = AgentContext(
+        previous_response_id=None, thread=thread, store=mock_store, request_context=None
+    )
+    workflow = Workflow(type="reasoning" if reasoning else "custom", tasks=[])
+    await context.start_workflow(workflow)
+    await context.add_workflow_task(CustomTask(title="First"))
+    task = CustomTask(title="Second")
+    await context.add_workflow_task(task)
+    task.title = "Updated"
+    await context.update_workflow_task(task, 1)
+    await context.end_workflow(expanded=True)
+
+    task.title = "Changed after completion"
+
+    # Consume the stream only after the producer has finished.
+    result = make_result()
+    result.done()
+    events = await all_events(stream_agent_response(context=context, result=result))
+    added, *updates, done = events
+    assert isinstance(added, ThreadItemAddedEvent)
+    assert isinstance(added.item, WorkflowItem)
+    assert added.item.workflow.tasks == (
+        [] if reasoning else [CustomTask(title="First")]
+    )
+    assert added.item.workflow.summary is None
+    assert not added.item.workflow.expanded
+    assert updates[-2] == ThreadItemUpdatedEvent(
+        item_id=added.item.id,
+        update=WorkflowTaskAdded(task=CustomTask(title="Second"), task_index=1),
+    )
+    assert updates[-1] == ThreadItemUpdatedEvent(
+        item_id=added.item.id,
+        update=WorkflowTaskUpdated(task=CustomTask(title="Updated"), task_index=1),
+    )
+    assert isinstance(done, ThreadItemDoneEvent)
+    assert isinstance(done.item, WorkflowItem)
+    assert done.item.workflow.tasks == [
+        CustomTask(title="First"),
+        CustomTask(title="Updated"),
+    ]
+    assert done.item.workflow.expanded
+
+
 @pytest.mark.parametrize("throw_guardrail", ["input", "output"])
 async def test_stream_agent_response_yields_item_removed_event(throw_guardrail):
     context = AgentContext(
