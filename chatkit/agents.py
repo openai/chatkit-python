@@ -161,7 +161,9 @@ class AgentContext(BaseModel, Generic[TContext]):
             duration = int(delta.total_seconds())
             self.workflow_item.workflow.summary = DurationSummary(duration=duration)
         self.workflow_item.workflow.expanded = expanded
-        await self.stream(ThreadItemDoneEvent(item=self.workflow_item))
+        await self.stream(
+            ThreadItemDoneEvent(item=self.workflow_item.model_copy(deep=True))
+        )
         self.workflow_item = None
 
     async def start_workflow(self, workflow: Workflow) -> None:
@@ -177,7 +179,9 @@ class AgentContext(BaseModel, Generic[TContext]):
             # Defer sending added event until we have tasks
             return
 
-        await self.stream(ThreadItemAddedEvent(item=self.workflow_item))
+        await self.stream(
+            ThreadItemAddedEvent(item=self.workflow_item.model_copy(deep=True))
+        )
 
     async def update_workflow_task(self, task: Task, task_index: int) -> None:
         """Update an existing workflow task and stream the delta."""
@@ -189,7 +193,7 @@ class AgentContext(BaseModel, Generic[TContext]):
             ThreadItemUpdatedEvent(
                 item_id=self.workflow_item.id,
                 update=WorkflowTaskUpdated(
-                    task=task,
+                    task=task.model_copy(deep=True),
                     task_index=task_index,
                 ),
             )
@@ -207,13 +211,15 @@ class AgentContext(BaseModel, Generic[TContext]):
         workflow.tasks.append(task)
 
         if workflow.type != "reasoning" and len(workflow.tasks) == 1:
-            await self.stream(ThreadItemAddedEvent(item=self.workflow_item))
+            await self.stream(
+                ThreadItemAddedEvent(item=self.workflow_item.model_copy(deep=True))
+            )
         else:
             await self.stream(
                 ThreadItemUpdatedEvent(
                     item_id=self.workflow_item.id,
                     update=WorkflowTaskAdded(
-                        task=task,
+                        task=task.model_copy(deep=True),
                         task_index=workflow.tasks.index(task),
                     ),
                 )
